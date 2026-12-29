@@ -35,3 +35,11 @@ export GITHUB_TOKEN=ghp_...            # PAT with repo scope
 ```
 
 Fork names can be overridden when running the workflow: set repo vars/inputs `trollstore_repo` and `trollstore_ref`.
+
+## 2026-12-29 — SPTM bypass hardening for iPhone12,1 (24B156)
+
+- momentarius now validates the two GPU-firmware patch sites (exact instruction words) before it writes the hook.
+- After the GPU lands the PTE, the CPU retires the stale TLB entry and verifies the self-reference mapping before reading orig_pte (prevents a zero PTE from becoming an invalid window PTE).
+- Window pool raised to 48 (96 candidates, RLIMIT_NOFILE 2048); TLB eviction does 3 passes.
+- momentarius deinit restores the self-reference PTE as well as every window PTE (verified), and evicts the TLB.
+- momentarius debug lines are also appended to Documents/momentarius.log (fsync per line) so a panic leaves the last stage on disk.
