@@ -10,6 +10,7 @@
 #import "DOEnvironmentManager.h"
 #import "DOJailbreaker.h"
 #import "DOTrollminusDeployer.h"
+extern void DOTraceFromUI(const char *message);
 #import "DOGlobalAppearance.h"
 #import "DOActionMenuButton.h"
 #import "DOUpdateViewController.h"
@@ -313,7 +314,9 @@ extern char **environ;
         BOOL didRemove = NO;
         BOOL showLogs = YES;
         [jailbreaker runWithError:&error didRemoveJailbreak:&didRemove showLogs:&showLogs];
+        DOTraceFromUI(error ? error.localizedDescription.UTF8String : "runWithError returned ok");
         dispatch_async(dispatch_get_main_queue(), ^{
+            DOTraceFromUI("error dispatch block entered");
             if (error && showLogs) {
                 [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Jailbreak failed with error: %@", error] debug:NO];
                 [self.navigationController pushViewController:[[DOLogCrashViewController alloc] initWithTitle:[error localizedDescription]] animated:YES];

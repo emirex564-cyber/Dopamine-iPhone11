@@ -38,6 +38,120 @@
 #import <IOSurface/IOSurfaceRef.h>
 int posix_spawnattr_set_registered_ports_np(posix_spawnattr_t * __restrict attr, mach_port_t portarray[], uint32_t count);
 
+// --- Trollminus stage / crash trace -----------------------------------------
+// Appends to Documents/jb-trace.log (visible in Files -> Trollminus Installer).
+// The path is resolved on first use, while HOME still points at the app
+// container; every line is write()+fsync so it survives a hard crash.
+#import <execinfo.h>
+#import <signal.h>
+#import <fcntl.h>
+#import <stdarg.h>
+#import <sys/ucontext.h>
+#import <mach/mach.h>
+
+static int gDoTraceFd = -1;
+
+static void DOTrace(const char *fmt, ...)
+{
+    char line[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if (n > (int)sizeof(line)) n = (int)sizeof(line);
+    if (gDoTraceFd < 0) {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) return;
+        char tracePath[448];
+        snprintf(tracePath, sizeof(tracePath), "%s/Documents/jb-trace.log", home);
+        gDoTraceFd = open(tracePath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (gDoTraceFd < 0) return;
+    }
+    write(gDoTraceFd, line, (size_t)n);
+    fsync(gDoTraceFd);
+    fprintf(stderr, "[jb-trace] %s", line);
+}
+
+void DOTraceFromUI(const char *message)
+{
+    DOTrace("ui: %s\n", message ? message : "(null)");
+}
+
+// Track the process footprint so a jetsam kill (no CRASH line) can be told
+// apart from a userspace fault.
+static void DOTraceMem(const char *tag)
+{
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        DOTrace("mem %s footprint_mb=%llu resident_mb=%llu\n", tag,
+                (unsigned long long)(info.phys_footprint >> 20),
+                (unsigned long long)(info.resident_size >> 20));
+    }
+}
+
+static void DOTraceBacktrace(void)
+{
+    void *frames[64];
+    int n = backtrace(frames, 64);
+    for (int i = 0; i < n; i++) {
+        Dl_info info;
+        if (dladdr(frames[i], &info) && info.dli_sname) {
+            DOTrace("  #%02d %p %s+0x%lx\n", i, frames[i], info.dli_sname,
+                    (unsigned long)((char *)frames[i] - (char *)info.dli_saddr));
+        } else if (dladdr(frames[i], &info) && info.dli_fname) {
+            DOTrace("  #%02d %p %s\n", i, frames[i], info.dli_fname);
+        } else {
+            DOTrace("  #%02d %p\n", i, frames[i]);
+        }
+    }
+}
+
+static void DOHandleSignal(int sig, siginfo_t *info, void *context)
+{
+    uint64_t pc = 0, lr = 0, sp = 0;
+#if defined(__arm64__) || defined(__aarch64__)
+    ucontext_t *uc = (ucontext_t *)context;
+    pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
+    lr = (uint64_t)uc->uc_mcontext->__ss.__lr;
+    sp = (uint64_t)uc->uc_mcontext->__ss.__sp;
+#endif
+    DOTrace("CRASH sink=SIG%d sig=%d fault=%p pc=0x%llx lr=0x%llx sp=0x%llx\n",
+            sig, sig, info ? info->si_addr : NULL,
+            (unsigned long long)pc, (unsigned long long)lr, (unsigned long long)sp);
+    DOTraceBacktrace();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void DOHandleException(NSException *exception)
+{
+    DOTrace("CRASH sink=NSException name=%s reason=%s\n",
+            exception.name.UTF8String, exception.reason.UTF8String);
+    for (NSString *frame in exception.callStackSymbols) {
+        DOTrace("  %s\n", frame.UTF8String);
+    }
+}
+
+static void DOInstallDiagnostics(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSSetUncaughtExceptionHandler(&DOHandleException);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = DOHandleSignal;
+        sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+        sigemptyset(&sa.sa_mask);
+        int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGTRAP, SIGFPE, SIGSYS };
+        for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+            sigaction(sigs[i], &sa, NULL);
+        }
+        DOTrace("=== diag installed pid=%d ===\n", getpid());
+    });
+}
+
 #define kCFPreferencesNoContainer CFSTR("kCFPreferencesNoContainer")
 void _CFPreferencesSetValueWithContainer(CFStringRef key, CFPropertyListRef value, CFStringRef applicationID, CFStringRef userName, CFStringRef hostName, CFStringRef containerPath);
 Boolean _CFPreferencesSynchronizeWithContainer(CFStringRef applicationID, CFStringRef userName, CFStringRef hostName, CFStringRef containerPath);
@@ -315,12 +429,15 @@ static BOOL LabCredCapture(uint64_t ucred, LabCredSnapshot *out)
 - (NSError *)buildPhysRWPrimitive
 {
     int r = -1;
-    if (device_supports_physrw_pte()) {
+    BOOL pte = device_supports_physrw_pte();
+    DOTrace("buildPhysRWPrimitive begin supports_pte=%d\n", pte);
+    if (pte) {
         r = libjailbreak_physrw_pte_init(false, 0);
     }
     else {
         r = libjailbreak_physrw_init(false);
     }
+    DOTrace("buildPhysRWPrimitive end r=%d\n", r);
     if (r != 0) {
         return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedBuildingPhysRW userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to build phys r/w primitive: %d", r]}];
     }
@@ -329,16 +446,22 @@ static BOOL LabCredCapture(uint64_t ucred, LabCredSnapshot *out)
 
 - (NSError *)cleanUpExploits
 {
+    DOTrace("cleanUpExploits begin\n");
     int r = [[DOExploitManager sharedManager] cleanUpExploits];
+    DOTrace("DOExploitManager cleanUpExploits r=%d\n", r);
     if (r != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedCleanup userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to cleanup exploits: %d", r]}];
+    DOTrace("IOSurface_map_cleanup begin\n");
     IOSurface_map_cleanup();
+    DOTrace("IOSurface_map_cleanup end\n");
     return nil;
 }
 
 - (NSError *)elevatePrivileges
 {
+    DOTrace("elevate begin\n");
     uint64_t proc = proc_self();
     uint64_t ucred = proc_ucred(proc);
+    DOTrace("elevate proc=0x%llx ucred=0x%llx\n", proc, ucred);
 
     // Record the hashed bytes before the first in-place edit.
     if (!gLabCredSnapshot.valid) {
@@ -356,6 +479,7 @@ static BOOL LabCredCapture(uint64_t ucred, LabCredSnapshot *out)
         }
     }
 
+    DOTrace("elevate snapshot valid=%d label=0x%llx\n", gLabCredSnapshot.valid, gLabCredSnapshot.label);
     // Get uid 0
     kwrite32(proc + koffsetof(proc, svuid), 0);
     kwrite32(ucred + koffsetof(ucred, svuid), 0);
@@ -375,14 +499,18 @@ static BOOL LabCredCapture(uint64_t ucred, LabCredSnapshot *out)
         kwrite32(proc + koffsetof(proc, flag), flag);
     }
     
+    DOTrace("elevate ids written flag=0x%x uid=%d gid=%d\n", flag, getuid(), getgid());
     if (getuid() != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to get root, uid still %d", getuid()]}];
     if (getgid() != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedGetRoot userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to get root, gid still %d", getgid()]}];
     
     // Unsandbox
     uint64_t label = kread_ptr(ucred + koffsetof(ucred, label));
+    DOTrace("elevate label=0x%llx; setting slot 1\n", label);
     mac_label_set(label, 1, -1);
+    DOTrace("elevate slot 1 written; probing /var\n");
     NSError *error = nil;
     [[NSFileManager defaultManager] contentsOfDirectoryAtPath:@"/var" error:&error];
+    DOTrace("elevate /var probe error=%d\n", error ? 1 : 0);
     if (error) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedUnsandbox userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to unsandbox, /var does not seem accessible (%s)", error.description.UTF8String]}];
     setenv("HOME", "/var/root", true);
     setenv("CFFIXED_USER_HOME", "/var/root", true);
@@ -413,8 +541,10 @@ static BOOL LabCredCapture(uint64_t ucred, LabCredSnapshot *out)
     proc_csflags_set(proc, CS_PLATFORM_BINARY);
     uint32_t csflags;
     csops(getpid(), CS_OPS_STATUS, &csflags, sizeof(csflags));
+    DOTrace("elevate csflags=0x%x platform=%d\n", csflags, (csflags & CS_PLATFORM_BINARY) != 0);
     if (!(csflags & CS_PLATFORM_BINARY)) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedPlatformize userInfo:@{NSLocalizedDescriptionKey:@"Failed to get CS_PLATFORM_BINARY"}];
     
+    DOTrace("elevate done\n");
     return nil;
 }
 
@@ -722,6 +852,8 @@ void *boomerang_server(struct boomerang_info *info)
 
 - (void)runWithError:(NSError **)errOut didRemoveJailbreak:(BOOL*)didRemove showLogs:(BOOL *)showLogs
 {
+    DOInstallDiagnostics();
+    DOTrace("runWithError begin\n");
     BOOL removeJailbreakEnabled = [[DOPreferenceManager sharedManager] boolPreferenceValueForKey:@"removeJailbreakEnabled" fallback:NO];
     BOOL tweaksEnabled = [[DOPreferenceManager sharedManager] boolPreferenceValueForKey:@"tweakInjectionEnabled" fallback:YES];
     BOOL idownloadEnabled = [[DOPreferenceManager sharedManager] boolPreferenceValueForKey:@"idownloadEnabled" fallback:NO];
@@ -734,8 +866,10 @@ void *boomerang_server(struct boomerang_info *info)
     [[DOUIManager sharedInstance] sendLog:startLog debug:YES];
     
     *errOut = [self gatherSystemInformation];
+    DOTrace("stage gatherSystemInformation -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) return;
     *errOut = [self doExploitation];
+    DOTrace("stage doExploitation -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) {
         // We don't care about the return value of cleanup at this point, we just need to prevent a panic on exit
         [self cleanUpExploits];
@@ -747,12 +881,18 @@ void *boomerang_server(struct boomerang_info *info)
     
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Building Phys R/W Primitive") debug:NO];
     *errOut = [self buildPhysRWPrimitive];
+    DOTrace("stage buildPhysRWPrimitive -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
+    DOTraceMem("after physrw");
     if (*errOut) {
+        DOTrace("error path: cleanUpExploits after physrw failure\n");
         [self cleanUpExploits];
+        DOTrace("error path: cleanup done, returning\n");
         return;
     }
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Cleaning Up Exploits") debug:NO];
     *errOut = [self cleanUpExploits];
+    DOTrace("stage cleanUpExploits -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
+    DOTraceMem("after cleanup");
     if (*errOut) return;
     
     // We will not be able to reset this after elevating privileges, so do it now
@@ -760,14 +900,18 @@ void *boomerang_server(struct boomerang_info *info)
 
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Elevating Privileges") debug:NO];
     *errOut = [self elevatePrivileges];
+    DOTrace("stage elevatePrivileges -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
+    DOTraceMem("after elevate");
 
     if (*errOut) return;
     *errOut = [self showNonDefaultSystemApps];
+    DOTrace("stage showNonDefaultSystemApps -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
     }
     *errOut = [self ensureDevModeEnabled];
+    DOTrace("stage ensureDevModeEnabled -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
@@ -775,12 +919,14 @@ void *boomerang_server(struct boomerang_info *info)
 
     // Now that we are unsandboxed, populate the jailbreak root path
     *errOut = [[DOEnvironmentManager sharedManager] ensureJailbreakRootExists];
+    DOTrace("stage ensureJailbreakRootExists -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
     }
     
     *errOut = [[DOEnvironmentManager sharedManager] prepareBootstrap];
+    DOTrace("stage prepareBootstrap -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
@@ -789,6 +935,7 @@ void *boomerang_server(struct boomerang_info *info)
     setenv("TERM", "xterm-256color", 1);
 
     *errOut = [[DOEnvironmentManager sharedManager] updateBootLogo];
+    DOTrace("stage updateBootLogo -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
@@ -801,6 +948,7 @@ void *boomerang_server(struct boomerang_info *info)
     
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Loading BaseBin TrustCache") debug:NO];
     *errOut = [self loadBasebinTrustcache];
+    DOTrace("stage loadBasebinTrustcache -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
@@ -815,6 +963,7 @@ void *boomerang_server(struct boomerang_info *info)
 
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Initializing Environment") debug:NO];
     *errOut = [self injectLaunchdHook];
+    DOTrace("stage injectLaunchdHook -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
@@ -828,6 +977,7 @@ void *boomerang_server(struct boomerang_info *info)
     // We also do it now though in case there is a failure between the now step and the userspace reboot
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Initializing Protection") debug:NO];
     *errOut = [self applyProtection];
+    DOTrace("stage applyProtection -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
@@ -835,6 +985,7 @@ void *boomerang_server(struct boomerang_info *info)
     
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Applying Bind Mount") debug:NO];
     *errOut = [self createFakeLib];
+    DOTrace("stage createFakeLib -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
@@ -844,6 +995,7 @@ void *boomerang_server(struct boomerang_info *info)
     exec_cmd_trusted(JBROOT_PATH("/usr/bin/killall"), "-9", "iconservicesagent", NULL);
     
     *errOut = [self finalizeBootstrapIfNeeded];
+    DOTrace("stage finalizeBootstrapIfNeeded -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) {
         [self cleanUpPostExploitation];
         return;
@@ -853,12 +1005,15 @@ void *boomerang_server(struct boomerang_info *info)
     
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Checking For Duplicate Apps") debug:NO];
     *errOut = [self ensureNoDuplicateApps];
+    DOTrace("stage ensureNoDuplicateApps -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
     if (*errOut) {
         [self cleanUpPostExploitation];
         *showLogs = NO;
         return;
     }
     *errOut = [self cleanUpPostExploitation];
+    DOTrace("stage cleanUpPostExploitation -> %s\n", (*errOut) ? (*errOut).localizedDescription.UTF8String : "ok");
+    DOTrace("runWithError end\n");
 
 
     //printf("Starting launch daemons...\n");
@@ -873,6 +1028,7 @@ void *boomerang_server(struct boomerang_info *info)
 
 - (void)finalize
 {
+    DOTrace("finalize begin\n");
     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Rebooting Userspace") debug:NO];
     if (!gLabCredSnapshot.valid) {
         [[DOEnvironmentManager sharedManager] rebootUserspace];

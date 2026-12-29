@@ -43,3 +43,10 @@ Fork names can be overridden when running the workflow: set repo vars/inputs `tr
 - Window pool raised to 48 (96 candidates, RLIMIT_NOFILE 2048); TLB eviction does 3 passes.
 - momentarius deinit restores the self-reference PTE as well as every window PTE (verified), and evicts the TLB.
 - momentarius debug lines are also appended to Documents/momentarius.log (fsync per line) so a panic leaves the last stage on disk.
+
+## 2026-12-29 — crash trace after "Building Phys R/W Primitive"
+
+- DOJailbreaker writes every jailbreak stage to Documents/jb-trace.log (write+fsync per line): gatherSystemInformation, doExploitation, buildPhysRWPrimitive result, cleanUpExploits (DOExploitManager + IOSurface_map_cleanup), elevatePrivileges step by step, and every step after it, plus process footprint.
+- Installs SIGSEGV/SIGBUS/SIGILL/SIGABRT/SIGTRAP/SIGFPE/SIGSYS and NSException handlers that dump signal, fault address, pc/lr and a symbolised backtrace to the same log before the process dies.
+- physrw_pte.c writes the handoff steps and return codes to Documents/physrw.log and reads back the two new MAGIC_PT entries after the self-map write (returns -12 if the CPU cannot see them).
+

@@ -10,6 +10,36 @@
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdlib.h>
+
+// Stage trace for the PTE handoff: appended to Documents/physrw.log (fsync per
+// line) so a userspace crash after this stage still leaves its last step on disk.
+static int gPrwTraceFd = -1;
+static void prw_trace(const char *fmt, ...)
+{
+	char line[512];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	if (n <= 0) return;
+	if (n > (int)sizeof(line)) n = (int)sizeof(line);
+	if (gPrwTraceFd < 0) {
+		const char *home = getenv("HOME");
+		if (!home || !home[0]) return;
+		char path[448];
+		snprintf(path, sizeof(path), "%s/Documents/physrw.log", home);
+		gPrwTraceFd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+		if (gPrwTraceFd < 0) return;
+	}
+	write(gPrwTraceFd, line, (size_t)n);
+	fsync(gPrwTraceFd);
+	fprintf(stderr, "[physrw] %s", line);
+	fflush(stderr);
+}
 
 void *gAsid = NULL;
 static pthread_mutex_t gLock;
@@ -152,8 +182,9 @@ int physrw_pte_handoff(pid_t pid, uint64_t *asidPtr)
 {
 	if (!pid || !asidPtr) return -1;
 
+	prw_trace("handoff begin pid=%d\n", pid);
 	uint64_t proc = proc_find(pid);
-	if (!proc) return -2;
+	if (!proc) { prw_trace("handoff no proc\n"); return -2; }
 
 	int ret = 0;
 	do {
@@ -167,6 +198,8 @@ int physrw_pte_handoff(pid_t pid, uint64_t *asidPtr)
 		if (!pmap) { ret = -5; break; };
 
 		uint64_t ttep = kread64(pmap + koffsetof(pmap, ttep));
+		prw_trace("handoff task=0x%llx map=0x%llx pmap=0x%llx ttep=0x%llx magic_va=0x%llx\n",
+		          task, vmMap, pmap, ttep, (uint64_t)MAGIC_PT_ADDRESS);
 
 		// Allocate magic page table to our process at last possible location
 		fprintf(stderr, "[physrw_pte] expand begin pmap=0x%llx va=0x%llx\n",
@@ -175,6 +208,7 @@ int physrw_pte_handoff(pid_t pid, uint64_t *asidPtr)
 		int exp_r = pmap_expand_range(pmap, MAGIC_PT_ADDRESS, L2_BLOCK_SIZE);
 		fprintf(stderr, "[physrw_pte] expand end result=%d\n", exp_r);
 		fflush(stderr);
+		prw_trace("handoff expand result=%d\n", exp_r);
 		if (exp_r != 0) { ret = -6; break; }
 
 		// Map in the magic page table at MAGIC_PT_ADDRESS
@@ -185,6 +219,8 @@ int physrw_pte_handoff(pid_t pid, uint64_t *asidPtr)
 		fprintf(stderr, "[physrw_pte] walk end level=%llu table=0x%llx l2=0x%llx\n",
 		        leafLevel, magicPT, l2Entry);
 		fflush(stderr);
+		prw_trace("handoff walk level=%llu magicPT=0x%llx l2EntryPA=0x%llx l2Entry=0x%llx\n",
+		          leafLevel, magicPT, l2EntryPA, l2Entry);
 		if (!magicPT || leafLevel != PMAP_TT_L2_LEVEL ||
 		    (l2Entry & 3) != (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE) ||
 		    (l2Entry & ARM_TTE_TABLE_MASK) != magicPT) { ret = -7; break; }
@@ -197,6 +233,7 @@ int physrw_pte_handoff(pid_t pid, uint64_t *asidPtr)
 		}
 		fprintf(stderr, "[physrw_pte] self-map end\n");
 		fflush(stderr);
+		prw_trace("handoff selfmap write ok\n");
 
 		// Map in the pmap at MAGIC_PT_ADDRESS+vm_real_kernel_page_size
 		uint64_t asid = pmap + (koffsetof(pmap, sw_asid) ?: koffsetof(pmap, asid));
@@ -212,13 +249,28 @@ int physrw_pte_handoff(pid_t pid, uint64_t *asidPtr)
 		}
 		fprintf(stderr, "[physrw_pte] asid-map end\n");
 		fflush(stderr);
+		prw_trace("handoff asid-map ok asid=0x%llx page_pa=0x%llx\n", *asidPtr, asid_page_pa);
 
 		if (getpid() == pid) {
 			flush_tlb();
 		}
+		// Read the two table entries back through the new user mapping before
+		// declaring the handoff done: if the CPU cannot walk MAGIC_PT_ADDRESS the
+		// fault happens here, inside the traced window, instead of in the middle
+		// of cleanup.
+		uint64_t want0 = magicPT | PERM_TO_PTE(PERM_KRW_URW) | PTE_NON_GLOBAL | PTE_OUTER_SHAREABLE | PTE_LEVEL3_ENTRY;
+		volatile uint64_t *magic = (volatile uint64_t *)MAGIC_PT_ADDRESS;
+		uint64_t got0 = magic[0];
+		uint64_t got1 = magic[1];
+		prw_trace("handoff readback entry0=0x%llx (want 0x%llx) entry1=0x%llx\n", got0, want0, got1);
+		if (got0 != want0 || got1 == 0) {
+			ret = -12;
+			break;
+		}
 	} while (0);
 
 	proc_rele(proc);
+	prw_trace("handoff ret=%d\n", ret);
 	return ret;
 }
 
@@ -228,6 +280,7 @@ int libjailbreak_physrw_pte_init(bool receivedHandoff, uint64_t asidPtr)
 
 	if (!receivedHandoff) {
 		int handoff_result = physrw_pte_handoff(getpid(), (uint64_t *)&gAsid);
+		prw_trace("physrw_pte_init handoff result=%d\n", handoff_result);
 		if (handoff_result != 0) {
 			gAsid = NULL;
 			pthread_mutex_destroy(&gLock);
