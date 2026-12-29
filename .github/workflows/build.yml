@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   TS_REPO: ${{ github.event.inputs.trollstore_repo || format('{0}/TrollStore', github.repository_owner) }}
@@ -152,3 +152,27 @@ jobs:
           name: Trollminus-Installer
           path: ${{ github.workspace }}/installer/dist/Trollminus Installer.ipa
           if-no-files-found: error
+
+      - name: Publish Release
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="trollminus-installer-v1.0.0"
+          IPA="dist/Trollminus Installer.ipa"
+          cat > /tmp/notes.md <<'EOF'
+          Trollminus Installer 1.0.0 - iPhone 11 (iPhone12,1), iOS 27.2.1.
+
+          - Rebranded UI: Trollminus Installer icon, wordmark, indigo/cyan theme, en+tr strings
+          - No Sileo / no Zebra: PkgManagers lists TrollStore only
+          - Bundled TrollStore (TrollStore fork, branch trollminus) deploys to /var/jb/Applications
+          - Rootless, ldid-signing; installed IPAs are regular uninstallable User apps and need no CoreTrust
+          - TrollStore binaries are added to the jailbreak trustcache on deploy
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" --clobber
+            gh release edit "$TAG" --title "Trollminus Installer 1.0.0" --notes-file /tmp/notes.md
+          else
+            gh release create "$TAG" "$IPA" --title "Trollminus Installer 1.0.0" --notes-file /tmp/notes.md
+          fi
